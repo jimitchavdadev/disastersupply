@@ -1,11 +1,23 @@
+import os
 from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import desc
+from redis import Redis
+from sqlalchemy import desc, text
 from sqlalchemy.orm import Session
 
 from .db import ReliefDispatch, ReliefStock, SessionLocal, get_db, init_db
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:16905/0")
+
+
+def _ping_redis() -> str:
+    try:
+        client = Redis.from_url(REDIS_URL, socket_connect_timeout=1)
+        return "ok" if client.ping() else "error"
+    except Exception:
+        return "unavailable"
 
 
 def _seed_if_empty(db: Session) -> None:
@@ -46,7 +58,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="DisasterSupply API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://127.0.0.1:13605", "http://localhost:13605"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -54,19 +66,26 @@ app.add_middleware(
 
 
 class DispatchCreate(BaseModel):
-    zone_name: str = Field(..., min_length=2)
-    priority: str = Field(default="CRITICAL")
-    item_name: str = Field(..., min_length=2)
-    units_allocated: int = Field(..., gt=0)
+    zone_name: str = Field(..., min_length=2, max_length=120)
+    priority: str = Field(default="CRITICAL", pattern="^(CRITICAL|HIGH|MEDIUM)$")
+    item_name: str = Field(..., min_length=2, max_length=120)
+    units_allocated: int = Field(..., gt=0, le=10000)
 
 
 class DeliveryProof(BaseModel):
-    proof_of_delivery: str = Field(..., min_length=3)
+    proof_of_delivery: str = Field(..., min_length=3, max_length=200)
 
 
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
-    return {"status": "ok", "service": "disastersupply-api", "dispatches": db.query(ReliefDispatch).count()}
+    db.execute(text("SELECT 1"))
+    return {
+        "status": "ok",
+        "service": "disastersupply-api",
+        "postgres": "ok",
+        "redis": _ping_redis(),
+        "dispatches": db.query(ReliefDispatch).count(),
+    }
 
 
 @app.get("/api/relief/overview")
@@ -109,12 +128,12 @@ def overview(db: Session = Depends(get_db)):
 
 @app.post("/api/relief/dispatch")
 def allocate_dispatch(payload: DispatchCreate, db: Session = Depends(get_db)):
-    stock = db.query(ReliefStock).filter(ReliefStock.item_name == payload.item_name).first()
+    stock = db.query(ReliefStock).filter(ReliefStock.item_name == payload.item_name).with_for_update().first()
     if not stock or stock.available_units < payload.units_allocated:
         raise HTTPException(status_code=400, detail="Insufficient relief stock")
     stock.available_units -= payload.units_allocated
     dispatch = ReliefDispatch(
-        zone_name=payload.zone_name,
+        zone_name=payload.zone_name.strip(),
         priority=payload.priority,
         item_name=payload.item_name,
         units_allocated=payload.units_allocated,
@@ -131,7 +150,9 @@ def confirm_delivery(dispatch_id: int, body: DeliveryProof, db: Session = Depend
     d = db.query(ReliefDispatch).filter(ReliefDispatch.id == dispatch_id).first()
     if not d:
         raise HTTPException(status_code=404, detail="Dispatch not found")
+    if d.status == "DELIVERED":
+        raise HTTPException(status_code=400, detail="Dispatch already delivered")
     d.status = "DELIVERED"
-    d.proof_of_delivery = body.proof_of_delivery
+    d.proof_of_delivery = body.proof_of_delivery.strip()
     db.commit()
     return {"id": d.id, "status": d.status}
