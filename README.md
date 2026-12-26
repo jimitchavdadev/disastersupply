@@ -37,3 +37,7 @@ cd ../frontend && npm install && npm run dev
 
 - No authentication/authorization layer (local demo scope).
 - `celery` is listed in `backend/requirements.txt` without active worker tasks, and `mobile/lib/offline_dispatch.dart` is a standalone Dart model without a Flutter project.
+
+## License
+
+Copyright 2026 Jimit Chavda. Licensed under the [Apache License, Version 2.0](LICENSE).
